@@ -7,7 +7,7 @@
 // byte, and a puzzle whose budget runs out is answered with the most-decided
 // grid the search saw, unknowns empty, in the stated format.
 
-import { EMPTY, FILLED, UNKNOWN, countLine, deduceLine, makeLine, type Line } from './line.ts';
+import { EMPTY, FILLED, UNKNOWN, completions, countLine, deduceLine, lineConsistent, makeLine, type Line } from './line.ts';
 
 export interface Puzzle {
   width: number;
@@ -32,6 +32,12 @@ export class Solver {
   private readonly linesOf: Int32Array;
   private readonly grid: Int8Array;
   private readonly lineUnknown: Int32Array;
+  /** Bumped whenever a cell of the line is set; drives propagate's dedup. */
+  private readonly lineVer: Int32Array;
+  /** The lineVer a line had when a propagate last finished deducing it, and in which propagate. */
+  private readonly doneVer: Int32Array;
+  private readonly doneRun: Int32Array;
+  private runStamp = 0;
   private unknown = 0;
   private readonly trail: number[] = [];
   private readonly forced: Int8Array;
@@ -57,6 +63,9 @@ export class Solver {
     }
     this.grid = new Int8Array(p.width * p.height);
     this.lineUnknown = new Int32Array(this.lines.length);
+    this.lineVer = new Int32Array(this.lines.length);
+    this.doneVer = new Int32Array(this.lines.length).fill(-1);
+    this.doneRun = new Int32Array(this.lines.length).fill(-1);
     for (let li = 0; li < this.lines.length; li++) this.lineUnknown[li] = this.lines[li]!.n;
     this.unknown = p.width * p.height;
     this.forced = new Int8Array(Math.max(p.width, p.height));
@@ -74,6 +83,8 @@ export class Solver {
     const b = this.linesOf[2 * idx + 1]!;
     this.lineUnknown[a]!--;
     this.lineUnknown[b]!--;
+    this.lineVer[a]!++;
+    this.lineVer[b]!++;
     queue.push(a, b);
   }
 
@@ -94,10 +105,20 @@ export class Solver {
    * undoes them).
    */
   private propagate(seed: number[]): boolean {
+    const run = ++this.runStamp;
     const queue = seed.slice();
     for (let head = 0; head < queue.length; head++) {
       const li = queue[head]!;
+      if (this.doneRun[li] === run && this.doneVer[li] === this.lineVer[li]) continue;
       const line = this.lines[li]!;
+      if (this.lineUnknown[li] === 0) {
+        // Fully decided: deduction has nothing to add, but the line must
+        // still satisfy its clue — a wrong branch completes lines wrongly.
+        if (!lineConsistent(line, this.grid)) return false;
+        this.doneRun[li] = run;
+        this.doneVer[li] = this.lineVer[li]!;
+        continue;
+      }
       if (!deduceLine(line, this.grid, this.forced)) return false;
       for (let pos = 0; pos < line.n; pos++) {
         const f = this.forced[pos]!;
@@ -107,6 +128,8 @@ export class Solver {
         // setCell queues the cell's two lines, this line among them.
         this.setCell(idx, f, queue);
       }
+      this.doneRun[li] = run;
+      this.doneVer[li] = this.lineVer[li]!;
     }
     return true;
   }
@@ -138,6 +161,23 @@ export class Solver {
     }
     const li = this.pickLine();
     const line = this.lines[li]!;
+    // When the most decided line has few completions left, branch over them
+    // whole: each one settles the line at once, and most die on the spot.
+    const comps = completions(line, this.grid, 24);
+    if (comps !== null) {
+      for (const comp of comps) {
+        const mark = this.trail.length;
+        const queue: number[] = [];
+        for (let pos = 0; pos < line.n; pos++) {
+          const idx = line.offset + pos * line.stride;
+          if (this.grid[idx] === UNKNOWN) this.setCell(idx, comp[pos]!, queue);
+        }
+        if (this.propagate(queue) && this.dfs()) return true;
+        this.undo(mark);
+        if (this.exhausted) return false;
+      }
+      return false;
+    }
     const total = countLine(line, this.grid, this.fillCounts);
     // The most decisive unknown cell of the line: the one whose rarer value is
     // rarest. Try its commoner value first.
@@ -179,7 +219,9 @@ export class Solver {
     if (ok) {
       this.best = this.grid.slice();
       this.bestUnknown = this.unknown;
-      if (this.dfs()) return { grid: this.grid.slice(), solved: true, nodes: this.nodes };
+      if (this.dfs() && this.lines.every((line) => lineConsistent(line, this.grid))) {
+        return { grid: this.grid.slice(), solved: true, nodes: this.nodes };
+      }
     }
     const grid = this.best.slice();
     for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) grid[i] = EMPTY;
