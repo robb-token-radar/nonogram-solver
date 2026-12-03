@@ -6,35 +6,33 @@
 // is written as solution.txt under the output directory, one line a row of
 // '#' (filled) and '.' (empty).
 //
-// The set's work is budgeted in search nodes, never by the clock, and shared
-// out by puzzle size with whatever a puzzle leaves unspent rolling on to the
-// rest, so two executions of the program write the same bytes.
+// Each puzzle's work is budgeted in solver work — branch nodes and probe
+// trials — never by the clock, so two executions of the program write the
+// same bytes. The budgets go by size class: probing is what cracks the
+// mid-size puzzles, so they get trials in proportion to their cells, while
+// the largest puzzles, where a single search node already costs the most,
+// get a bounded taste of both and a best-effort answer.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Solver, gridText, readPuzzle, type Puzzle } from './solver.ts';
 
-/** Branch nodes the whole set may spend; tuned so the set answers in seconds. */
-const TOTAL_NODES = 120_000;
-/** A puzzle's floor, so a small one is never starved by the shares' rounding. */
-const MIN_NODES = 1_500;
+/** Above this many cells a puzzle is in the largest class. */
+const BIG_CELLS = 2500;
+
+function budgets(cells: number): { nodes: number; probes: number } {
+  if (cells > BIG_CELLS) return { nodes: 250, probes: 8_000 };
+  return { nodes: 3_000, probes: 8_000 + 4 * cells };
+}
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const ids = readdirSync(I).sort();
-const puzzles: Puzzle[] = ids.map((id) => readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')));
-
-let nodesLeft = TOTAL_NODES;
-let cellsLeft = puzzles.reduce((sum, p) => sum + p.width * p.height, 0);
-for (let k = 0; k < ids.length; k++) {
-  const puzzle = puzzles[k]!;
-  const cells = puzzle.width * puzzle.height;
-  const share = Math.max(MIN_NODES, Math.floor((nodesLeft * cells) / Math.max(1, cellsLeft)));
-  const budget = Math.min(nodesLeft, share);
-  const result = new Solver(puzzle).solve(budget);
-  nodesLeft -= result.nodes;
-  cellsLeft -= cells;
-  mkdirSync(join(O, ids[k]!), { recursive: true });
-  writeFileSync(join(O, ids[k]!, 'solution.txt'), gridText(puzzle, result.grid));
+for (const id of ids) {
+  const puzzle: Puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
+  const { nodes, probes } = budgets(puzzle.width * puzzle.height);
+  const result = new Solver(puzzle).solve(nodes, probes);
+  mkdirSync(join(O, id), { recursive: true });
+  writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, result.grid));
 }
